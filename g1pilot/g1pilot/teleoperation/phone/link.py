@@ -5,14 +5,20 @@ Handy-Bedienung in der Demo-GUI: Gateway + Bluetooth starten, Befehle des
 Handys mit DENSELBEN Methoden ausfuehren wie die Knoepfe der PC-GUI, Status
 fuers Handy zusammenstellen, Kopplung/Steuerhoheit am PC.
 
-Nur aktiv mit G1_PHONE=1 (Start-Fenster: »Handy-Zugang«). Sonst gibt es
-keinen Knopf, keinen Thread und keine Bluetooth-Werbung.
+In der Demo-GUI immer dabei (G1_PHONE=0 schaltet es ganz ab). Bluetooth
+startet aber erst, wenn jemand oben auf »Handy« klickt: ohne Dongle gibt es
+beim normalen Start keine Fehlermeldung, und erst der Klick sucht den
+BlueZ-Adapter. Fehlt er, steht im Handy-Fenster ein verstaendlicher Hinweis
+und »Bluetooth erneut versuchen«.
 
+  G1_PHONE              1 = Handy-Knopf in der Demo-GUI (Default), 0 = ganz aus
   G1_PHONE_BT_ADAPTER   auto (Default: Dongle ohne Controller) | hciN | MAC des Dongles
   G1_PHONE_BT_NAME      Name beim Werben (Default "G1 SIM" / "G1 REAL")
   G1_PHONE_BT_ENCRYPT   1 = zusaetzlich BLE-Kopplung verlangen (Default 0)
   G1_PHONE_VIEW_ESTOP   1 = auch Ansicht-Handys duerfen NOT-HALT (Default 1)
   G1_PHONE_STORE        Geraeteliste (Default ~/.config/g1pilot/phone_devices.json)
+  G1_PHONE_WEB_URL      Adresse der Handy-Seite fuer QR-Code/Text im Handy-Fenster
+                        (Default https://nilsmeier1812.github.io/G1/)
 
 Verbindungsverlust oder entzogene Steuerhoheit bricht eine vom Handy
 gestartete Bewegung (Ablauf, Sichere Pose, Grundstellung) ab.
@@ -23,10 +29,15 @@ import os
 import time
 
 from PyQt6.QtCore import QTimer, Qt
+from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
+    QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QListWidget,
+    QListWidgetItem, QScrollArea, QWidget,
 )
 
+from g1pilot.utils.qr_code import qr_matrix
+from g1pilot.utils.ui_icons import icon, set_icon
+from g1pilot.teleoperation import dialog_style as DS
 from g1pilot.teleoperation import status_line
 from g1pilot.teleoperation.phone import gateway as G
 
@@ -39,23 +50,51 @@ HAND_ARGS = {"open": (None, "open"), "close": (None, "close"),
              "right_open": ("right", "open"), "right_close": ("right", "close")}
 
 
+WEB_URL_DEFAULT = "https://nilsmeier1812.github.io/G1/"   # GitHub Pages, .github/workflows/phone-pages.yml
+QR_QUIET = 4             # Ruhezone in Modulen (Norm: mindestens 4)
+
+
+def web_url():
+    """Adresse der Handy-Seite (QR-Code + Text im Handy-Fenster)."""
+    return os.environ.get("G1_PHONE_WEB_URL", "").strip() or WEB_URL_DEFAULT
+
+
+def qr_pixmap(text, px=190):
+    """QR-Code als QPixmap: schwarz auf weiss mit Ruhezone, ganzzahlig skaliert
+    (scharfe Kanten, auch auf dunklem Dialog gut scanbar). Groesse <= px."""
+    m = qr_matrix(text)
+    n = len(m) + 2 * QR_QUIET
+    scale = max(1, px // n)
+    img = QImage(n * scale, n * scale, QImage.Format.Format_RGB32)
+    img.fill(QColor("#ffffff"))
+    p = QPainter(img)
+    for y, row in enumerate(m):
+        for x, dark in enumerate(row):
+            if dark:
+                p.fillRect((x + QR_QUIET) * scale, (y + QR_QUIET) * scale, scale, scale,
+                           QColor("#000000"))
+    p.end()
+    return QPixmap.fromImage(img)
+
+
 def enabled():
-    return os.environ.get("G1_PHONE", "0").strip().lower() in ("1", "true", "yes", "on")
+    return os.environ.get("G1_PHONE", "1").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _env_flag(name, default):
     return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
 
 
-def attach(gui, start_ble=True):
-    """In DemoGUI.__init__ aufgerufen. -> PhoneLink oder None (aus)."""
+def attach(gui, start_ble=False):
+    """In DemoGUI.__init__ aufgerufen. -> PhoneLink oder None (aus).
+    Bluetooth startet erst beim Klick auf »Handy« (start_bluetooth)."""
     if not enabled():
         return None
     return PhoneLink(gui, start_ble=start_ble)
 
 
 class PhoneLink:
-    def __init__(self, gui, start_ble=True, gateway=None):
+    def __init__(self, gui, start_ble=False, gateway=None):
         self.gui = gui
         node = gui.node
         log = lambda t: node.get_logger().info(t)   # noqa: E731
@@ -69,8 +108,9 @@ class PhoneLink:
         self._phone_motion = False      # Bewegung vom Handy gestartet, laeuft evtl. noch
         self._ble_state = None
         self.dialog = None
+        self._ble_wanted = False         # erst nach Klick auf »Handy«
         if start_ble:
-            self.ble.start()
+            self.start_bluetooth()
         self._tick_timer = QTimer(gui)
         self._tick_timer.timeout.connect(self.tick)
         self._tick_timer.start(TICK_MS)
@@ -85,6 +125,16 @@ class PhoneLink:
         self._btn_css = btn.styleSheet()
         btn.setVisible(True)
         btn.clicked.connect(self.show_dialog)
+        self._update_button()
+
+    def start_bluetooth(self):
+        """BlueZ-Adapter suchen und werben (Hintergrund-Thread). Mehrfach
+        aufrufbar; nach einem Fehler startet es neu."""
+        self._ble_wanted = True
+        self._ble_state = None          # Fehler danach wieder in der Statuszeile
+        if not self.ble.running:
+            self.gui._status("Handy-Bluetooth: suche Bluetooth-Adapter …", "#4fc3f7")
+            self.ble.start()
         self._update_button()
 
     def stop(self):
@@ -103,10 +153,14 @@ class PhoneLink:
         g = self.gui
         if self._phone_motion and not g.seq.active:
             self._phone_motion = False
-        if self.ble.state != self._ble_state:
+        if self._ble_wanted and self.ble.state != self._ble_state:
             self._ble_state = self.ble.state
             if self._ble_state.startswith("Fehler"):
-                g._status(f"📱 Handy-Bluetooth: {self._ble_state}", "#ffb300")
+                g._status(f"Handy-Bluetooth: {self._ble_state[len('Fehler: '):]}", "#ffb300")
+            elif self._ble_state.startswith("wirbt"):
+                g._status(f"Handy-Bluetooth bereit: {self._ble_state}", "#4fc3f7")
+            if self.dialog is not None:
+                self.dialog.refresh()
         self._update_button()
 
     def _on_event(self, kind, text):
@@ -116,7 +170,7 @@ class PhoneLink:
             g._cancel()
             text += " Vom Handy gestartete Bewegung abgebrochen."
         color = "#ef5350" if kind in ("control_lost", "disconnected", "pair_failed") else "#4fc3f7"
-        g._status(f"📱 {text}", color)
+        g._status(f"Handy: {text}", color)
         if self.dialog is not None:
             self.dialog.refresh()
 
@@ -124,15 +178,17 @@ class PhoneLink:
         connected, name, role, ctl = self.gw.state()
         b = self.gui.btn_phone
         if ctl:
-            text, color = f"📱 {name} bedient", "#ffb300"
+            text, color = f"{name} bedient", "#ffb300"
         elif connected:
-            text, color = f"📱 {name}", "#4fc3f7"
+            text, color = f"{name}", "#4fc3f7"
         else:
-            text, color = "📱 Handy", None
+            text, color = "Handy", None
         if text != b.text():
             b.setText(text)
             b.setStyleSheet(self._btn_css + (f" QPushButton {{ color:{color}; }}" if color else ""))
-        b.setToolTip(f"Handy-Zugang (Bluetooth): {self.ble.state}")
+            set_icon(b, "smartphone", color or "#dddddd", 16)
+        b.setToolTip(f"Handy-Zugang (Bluetooth): {self.ble.state}" if self._ble_wanted
+                     else "Handy-Zugang: Klick startet Bluetooth und zeigt die Kopplung")
 
     # ── Befehle ─────────────────────────────────────────────────────────
     def _execute(self, a):
@@ -144,9 +200,9 @@ class PhoneLink:
         self.gw.result(cid, ok, text)
         self.gui.node.get_logger().info(f"Handy »{who}«: {action} {arg or ''} -> {text}")
         if action != "estop":       # NOT-HALT setzt seine eigene Statuszeile
-            self.gui._status(f"📱 {who}: {text}", "#4fc3f7" if ok else "#ffb300")
+            self.gui._status(f"Handy »{who}«: {text}", "#4fc3f7" if ok else "#ffb300")
         else:
-            self.gui._status(f"📱 NOT-HALT vom Handy »{who}« — Roboter ist weich geschaltet.",
+            self.gui._status(f"NOT-HALT vom Handy »{who}« — Roboter ist weich geschaltet.",
                              "#ef5350")
 
     def _do_estop(self, _arg):
@@ -345,7 +401,7 @@ class PhoneLink:
             "sm": g.seq.mode,
         }
         if g.seq.active:
-            # Ablauf: Zustand, Name, Schritt i/n (Handy: »Weiter ▶« beim Warten).
+            # Ablauf: Zustand, Name, Schritt i/n (Handy: »Weiter« beim Warten).
             st["seq"] = {"s": g.seq.state, "n": (g.seq.label or "")[:40],
                          "i": g.seq.index + 1, "t": g.seq.total}
         if not g.sim_mode:
@@ -415,6 +471,7 @@ class PhoneLink:
 
     # ── Dialog am PC ────────────────────────────────────────────────────
     def show_dialog(self):
+        self.start_bluetooth()
         if self.dialog is None:
             self.dialog = PhoneDialog(self)
         self.dialog.refresh()
@@ -423,55 +480,174 @@ class PhoneLink:
 
 
 class PhoneDialog(QDialog):
-    """Kopplung, Geraeteliste, Bedienung zurueckholen."""
+    """Kopplung, Geraeteliste, Bedienung zurueckholen (Karten-Look, dialog_style)."""
 
     def __init__(self, link):
         super().__init__(link.gui)
         self.link = link
         self.setWindowTitle("Handy-Zugang")
-        self.setMinimumWidth(520)
-        lay = QVBoxLayout(self)
+        self.setMinimumWidth(560)
+        self.setStyleSheet(DS.DIALOG_CSS)
+        self.resize(600, 900)
+        # Inhalt in einer Scroll-Flaeche: kleine Bildschirme scrollen statt zu quetschen
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        body = QWidget()
+        body.setObjectName("dbody")
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        head = QHBoxLayout()
+        head.setSpacing(14)
+        head.addWidget(DS.icon_box("smartphone", DS.ACCENT, 24, 46))
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        t = QLabel("Handy-Zugang")
+        t.setStyleSheet("font-size:20px; font-weight:800;")
+        col.addWidget(t)
+        s = QLabel("Android-Handy per Bluetooth: ansehen oder bedienen. "
+                   "NOT-HALT geht vom Handy immer.")
+        s.setWordWrap(True)
+        s.setStyleSheet(f"color:{DS.MUTED}; font-size:13px;")
+        col.addWidget(s)
+        head.addLayout(col, 1)
+        lay.addLayout(head)
+
+        # Verbindung
+        box, cl = DS.card("Verbindung", "bluetooth", DS.ACCENT)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.state_dot = DS.dot(DS.MUTED)
+        row.addWidget(self.state_dot, 0, Qt.AlignmentFlag.AlignTop)
         self.lbl_state = QLabel()
         self.lbl_state.setWordWrap(True)
-        self.lbl_state.setStyleSheet("color:#ddd; font-size:15px;")
-        lay.addWidget(self.lbl_state)
-        self.btn_revoke = QPushButton("Bedienung zurückholen")
+        self.lbl_state.setStyleSheet("font-size:14px;")
+        row.addWidget(self.lbl_state, 1)
+        cl.addLayout(row)
+        btns = QHBoxLayout()
+        self.btn_retry = QPushButton("Bluetooth erneut versuchen")
+        set_icon(self.btn_retry, "refresh-cw", DS.FG, 16)
+        self.btn_retry.clicked.connect(lambda: (link.start_bluetooth(), self.refresh()))
+        self.btn_retry.setVisible(False)
+        btns.addWidget(self.btn_retry)
+        self.btn_revoke = DS.kind(QPushButton("Bedienung zurückholen"), "warn")
+        set_icon(self.btn_revoke, "rotate-ccw", DS.FG, 16)
+        self.btn_revoke.setToolTip("Das Handy darf danach nur noch ansehen (und NOT-HALT).")
         self.btn_revoke.clicked.connect(lambda: (link.gw.revoke_control(), self.refresh()))
-        lay.addWidget(self.btn_revoke)
+        btns.addWidget(self.btn_revoke)
+        btns.addStretch(1)
+        cl.addLayout(btns)
+        lay.addWidget(box)
 
-        lay.addWidget(QLabel("Neues Handy koppeln:"))
+        # Handy-Seite (fuer neue Benutzer: QR-Code statt Adresse abtippen)
+        box, cl = DS.card("Handy-Seite öffnen", "qr-code", DS.ACCENT,
+                          "Für neue Handys: einmal scannen, danach läuft die Seite offline.")
+        url = web_url()
         row = QHBoxLayout()
-        self.btn_pair_op = QPushButton("Als Bediener koppeln")
+        row.setSpacing(16)
+        self.lbl_qr = QLabel()
+        self.lbl_qr.setObjectName("phone_qr")
+        try:
+            self.lbl_qr.setPixmap(qr_pixmap(url))
+            self.lbl_qr.setToolTip(url)
+            self.lbl_qr.setStyleSheet("background:#ffffff; border-radius:8px;")
+        except ValueError:
+            self.lbl_qr.setVisible(False)          # Adresse zu lang: nur Text
+        row.addWidget(self.lbl_qr, 0, Qt.AlignmentFlag.AlignTop)
+        col = QVBoxLayout()
+        col.setSpacing(8)
+        steps = QLabel(
+            "1. QR-Code mit der Kamera des Android-Handys scannen und in <b>Chrome</b> öffnen.<br>"
+            "2. Chrome-Menü → <b>Zum Startbildschirm hinzufügen</b>.<br>"
+            "3. Hier unten <b>Als Bediener koppeln</b> und den Code am Handy eingeben.")
+        steps.setWordWrap(True)
+        steps.setTextFormat(Qt.TextFormat.RichText)
+        steps.setStyleSheet("font-size:13px;")
+        col.addWidget(steps)
+        self.lbl_url = QLabel(url)
+        self.lbl_url.setObjectName("phone_url")
+        self.lbl_url.setWordWrap(True)
+        self.lbl_url.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_url.setStyleSheet(
+            f"color:{DS.ACCENT}; font-family:monospace; font-size:13px; padding:6px 8px;"
+            "background:#16181b; border-radius:8px;")
+        col.addWidget(self.lbl_url)
+        crow = QHBoxLayout()
+        self.btn_copy = DS.kind(QPushButton("Adresse kopieren"), "ghost")
+        set_icon(self.btn_copy, "copy", DS.FG, 16)
+        self.btn_copy.clicked.connect(self._copy_url)
+        crow.addWidget(self.btn_copy)
+        crow.addStretch(1)
+        col.addLayout(crow)
+        col.addStretch(1)
+        row.addLayout(col, 1)
+        cl.addLayout(row)
+        lay.addWidget(box)
+
+        # Koppeln
+        box, cl = DS.card("Neues Handy koppeln", "plus", DS.OK,
+                          "Code erscheint hier und wird am Handy eingegeben.")
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.btn_pair_op = DS.kind(QPushButton("Als Bediener koppeln"), "primary")
+        set_icon(self.btn_pair_op, "smartphone", "#ffffff", 16)
         self.btn_pair_view = QPushButton("Nur Ansicht koppeln")
+        set_icon(self.btn_pair_view, "eye", DS.FG, 16)
         self.btn_pair_op.clicked.connect(lambda: self._pair(G.ROLE_OPERATE))
         self.btn_pair_view.clicked.connect(lambda: self._pair(G.ROLE_VIEW))
-        row.addWidget(self.btn_pair_op)
-        row.addWidget(self.btn_pair_view)
-        lay.addLayout(row)
+        row.addWidget(self.btn_pair_op, 1)
+        row.addWidget(self.btn_pair_view, 1)
+        cl.addLayout(row)
         self.lbl_code = QLabel("")
         self.lbl_code.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_code.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.lbl_code.setStyleSheet("color:#ffb300; font-size:34px; font-weight:800;"
-                                    "font-family:monospace; padding:10px;")
-        lay.addWidget(self.lbl_code)
+        self.lbl_code.setStyleSheet(
+            f"color:{DS.WARN}; font-size:32px; font-weight:800; font-family:monospace;"
+            "letter-spacing:3px; padding:12px; background:#16181b; border:1px dashed #5c4a1a;"
+            "border-radius:12px;")
+        self.lbl_code.setMinimumHeight(76)
+        self.lbl_code.setVisible(False)
+        cl.addWidget(self.lbl_code)
         self.lbl_hint = QLabel("")
         self.lbl_hint.setWordWrap(True)
-        self.lbl_hint.setStyleSheet("color:#aaa;")
-        lay.addWidget(self.lbl_hint)
+        self.lbl_hint.setStyleSheet(f"color:{DS.MUTED}; font-size:13px;")
+        cl.addWidget(self.lbl_hint)
+        lay.addWidget(box)
 
-        lay.addWidget(QLabel("Gekoppelte Handys:"))
+        # Geraete
+        box, cl = DS.card("Gekoppelte Handys", "shield-check", DS.FG)
         self.list = QListWidget()
-        lay.addWidget(self.list)
-        self.btn_remove = QPushButton("Ausgewähltes Handy entfernen")
+        self.list.setFixedHeight(130)
+        cl.addWidget(self.list)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.btn_remove = DS.kind(QPushButton("Ausgewähltes Handy entfernen"), "ghost")
+        set_icon(self.btn_remove, "trash-2", DS.BAD, 16)
         self.btn_remove.clicked.connect(self._remove)
-        lay.addWidget(self.btn_remove)
+        row.addWidget(self.btn_remove)
+        cl.addLayout(row)
+        lay.addWidget(box)
+
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
+        lay.addStretch(1)
         self._timer.start(500)
+
+    def _copy_url(self):
+        QApplication.clipboard().setText(self.lbl_url.text())
+        self.btn_copy.setText("Kopiert")
+        QTimer.singleShot(1500, lambda: self.btn_copy.setText("Adresse kopieren"))
 
     def _pair(self, role):
         code = self.link.gw.start_pairing(role)
         self.lbl_code.setText(code)
+        self.lbl_code.setVisible(True)
         self.lbl_hint.setText(
             f"Code am Handy eingeben (Rolle: {G.ROLE_TITLE[role]}). Gilt "
             f"{int(G.PAIRING_TIMEOUT_S)} s und nur einmal. Der Code geht nie über Funk.")
@@ -485,7 +661,17 @@ class PhoneDialog(QDialog):
     def refresh(self):
         gw = self.link.gw
         connected, name, role, ctl = gw.state()
-        lines = [f"Bluetooth: {self.link.ble.state}"]
+        ble = self.link.ble.state
+        failed = ble.startswith("Fehler")
+        if failed:
+            ble = ble[len("Fehler: "):]
+        elif ble == "startet":
+            ble = "sucht Bluetooth-Adapter …"
+        lines = [f"Bluetooth: {ble}"]
+        self.btn_retry.setVisible(failed)
+        self.lbl_state.setStyleSheet("color:%s; font-size:14px;" % (DS.WARN if failed else DS.FG))
+        DS.set_dot(self.state_dot, DS.WARN if failed else DS.OK if ctl else
+                   DS.ACCENT if connected else DS.MUTED)
         if connected:
             lines.append(f"Verbunden: {name} ({G.ROLE_TITLE[role]})"
                          + (" — bedient gerade" if ctl else ""))
@@ -495,6 +681,7 @@ class PhoneDialog(QDialog):
         self.btn_revoke.setEnabled(ctl)
         if not gw.pairing_active and self.lbl_code.text():
             self.lbl_code.setText("")
+            self.lbl_code.setVisible(False)
             self.lbl_hint.setText("Kopplung beendet.")
         devs = gw.list_devices()
         keys = [d["dev"] for d in devs]
@@ -502,6 +689,8 @@ class PhoneDialog(QDialog):
         if keys != shown:
             self.list.clear()
             for d in devs:
-                it = QListWidgetItem(f"{d['name']}  ({G.ROLE_TITLE[d['role']]})")
+                it = QListWidgetItem(f"{d['name']}   ·   {G.ROLE_TITLE[d['role']]}")
+                it.setIcon(icon("smartphone" if d["role"] == G.ROLE_OPERATE else "eye",
+                                DS.MUTED, 18))
                 it.setData(Qt.ItemDataRole.UserRole, d["dev"])
                 self.list.addItem(it)

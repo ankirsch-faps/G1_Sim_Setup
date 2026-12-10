@@ -17,7 +17,11 @@ Zwei Anzeigen, beide nur lesend:
 """
 import json
 
-from g1pilot.teleoperation.ps4_arm_teleop import COLORS, MODE_LABEL, SELECTION_LABEL
+from g1pilot.teleoperation.ps4_arm_teleop import (COLORS, FULL_ESTOP_HOLD_S, MODE_LABEL,
+                                                  SELECTION_LABEL)
+
+# Taste des Voll-Notaus in Hilfe/Legende, Haltezeit aus FULL_ESTOP_HOLD_S.
+FULL_ESTOP_KEY = f"R1 + L1 + PS ({FULL_ESTOP_HOLD_S:g} s halten)".replace(".", ",")
 
 STALE_S = 3.0           # aelter -> "keine Daten"
 GREY, GREEN, AMBER, RED = "#888888", "#66bb6a", "#ffb300", "#ef5350"
@@ -173,6 +177,9 @@ def ps4_text(status, age_s, sim=False, walk=None, device=None):
     if status.get("speed_req") not in (None, speed):
         speed += " (max.)"     # GUI wollte schneller, Controller-Grenze max_speed
     color = _hex(COLORS[sel]) if sel in COLORS else GREY
+    if sel == "box":
+        return (f"{c}: BOX – beide Hände gekoppelt · {mode} · {speed} "
+                "(Steuerkreuz ↑ = lösen)"), color
     return f"{c}: Hand {label} · {mode} · {speed}", color
 
 
@@ -240,6 +247,8 @@ def walk_tile_hint(state, age_s):
 PS4_HELP = (
     ("Steuerkreuz links / rechts", "Hand LINKS / RECHTS auswählen"),
     ("Steuerkreuz hoch / runter", "BEIDE Hände / BEIDE gespiegelt"),
+    ("Steuerkreuz hoch in BEIDE", "BOX: beide Hände starr gekoppelt (LED pink), Sticks bewegen/"
+                                  "drehen die Box um ihre Mitte, Kreis gesperrt · nochmal hoch = lösen"),
     ("Dreieck", "Umschalten Verschieben ↔ Drehen"),
     ("Linker Stick", "Verschieben: vor/zurück + links/rechts · Drehen: kippen + schwenken"),
     ("Rechter Stick", "Verschieben: hoch/runter · Drehen: rollen"),
@@ -250,8 +259,8 @@ PS4_HELP = (
     ("Share (1 s halten)", "Grundstellung"),
     ("L3 (linken Stick drücken)", "Ablauf »Schritt für Schritt«: nächster Schritt (»Weiter«)"),
     ("L2 drücken", "Modus GEHEN (Arm-Tasten gesperrt, LED blau)"),
-    ("L2 halten", "GEHEN: linker Stick vor/seitlich, rechter Stick drehen, "
-                  "Steuerkreuz hoch/runter Geh-Tempo (nur im Walk-Modus)"),
+    ("L2 halten", "GEHEN: linker Stick vor/seitlich, rechter Stick drehen "
+                  "(nur im Walk-Modus)"),
     ("R2 drücken", "Modus GREIFEN (Arme übernehmen – auch nach NOT-HALT)"),
     ("R2 halten + rechter Stick links/rechts", "HÜFTE drehen (Oberkörper links/rechts, Arme drehen mit)"),
     ("R2 halten + R3", "Hüfte zurück zur Mitte"),
@@ -259,7 +268,7 @@ PS4_HELP = (
      "POSE-SCHNELLWAHL: einer von 16 Plätzen, R2 loslassen = anfahren (geplant), "
      "Kreuz = verwerfen · Zuordnung im Fenster »Posen & Abläufe«"),
     ("PS", "NOT-HALT"),
-    ("R1 + L1 + PS (2 s halten)", "VOLL-NOTAUS: ganzer G1 in Damp (vibriert, loslassen = Abbruch)"),
+    (FULL_ESTOP_KEY, "VOLL-NOTAUS: ganzer G1 in Damp (vibriert, loslassen = Abbruch)"),
 )
 
 
@@ -275,14 +284,15 @@ def ps4_help(status=None):
 # Gruppen fuer das Belegungs-Fenster: (Titel, Icon, Farbschluessel, Tasten).
 PS4_HELP_GROUPS = (
     ("Hand wählen und bewegen", "hand", "manip",
-     ("Steuerkreuz links / rechts", "Steuerkreuz hoch / runter", "Dreieck", "Linker Stick",
+     ("Steuerkreuz links / rechts", "Steuerkreuz hoch / runter", "Steuerkreuz hoch in BEIDE",
+      "Dreieck", "Linker Stick",
       "Rechter Stick", "L1 / R1", "Kreis / Viereck", "Kreuz")),
     ("Modus und Gehen", "footprints", "walk", ("L2 drücken", "L2 halten", "R2 drücken")),
     ("Hüfte", "rotate-cw", "waist", ("R2 halten + rechter Stick links/rechts", "R2 halten + R3")),
     ("Abläufe, Posen und Grundstellung", "play", "seq", (
         "R2 halten + Steuerkreuz 2× (z. B. ↓ ↑)", "L3 (linken Stick drücken)",
         "Share (1 s halten)")),
-    ("Sicherheit", "octagon-alert", "safety", ("PS", "R1 + L1 + PS (2 s halten)", "Options")),
+    ("Sicherheit", "octagon-alert", "safety", ("PS", FULL_ESTOP_KEY, "Options")),
 )
 
 

@@ -33,6 +33,7 @@ from g1pilot.manipulation import arm_command as ac
 from g1pilot.manipulation.arm_geometry import ArmGeometry, Environment, HAND_LINK_MIN
 from g1pilot.manipulation.arm_planner_process import PlannerProcess
 from g1pilot.manipulation.ik_servo_process import IkServoProcess
+from g1pilot.teleoperation.box_lock import BOX_LOCK_TOPIC, BOX_STATUS_TOPIC
 from g1pilot.manipulation.arm_planner import DEFAULTS as PLANNER_DEFAULTS
 from g1pilot.manipulation.waist_hold import (
     WaistHold, WaistPassthrough, enable_target, parse_waist_mode,
@@ -204,6 +205,12 @@ class ArmController(Node):
         # Marker-Steuerung: unter diesem Abstand [m] wird die Annaeherung an ein
         # Objekt verlangsamt (bis 25 %), damit die Hand sanft aufsetzt.
         self.declare_parameter("gate_slow_dist", 0.05)
+        # Selbstkollision: Steckt die KOMMANDIERTE Stellung schon in den Huellen
+        # (z. B. ENABLE nach NOT-HALT: schlaffe Haende liegen an der Huefte),
+        # duerfen die Arme sich bewegen, solange kein Paar mehr als so viel [m]
+        # tiefer steckt als das tiefste beim Hineingeraten und kein neues Paar
+        # dazukommt (frei schieben/heraus ja, hinein nein). 0 = nur heraus.
+        self.declare_parameter("gate_escape_slack", 0.005)
         # Reine Hand-Posen (nur left_hand/right_hand): so lange nach dem Senden
         # warten, bis "reached" gemeldet wird (Inspire schliesst voll in ~1.3 s).
         self.declare_parameter("hand_only_settle_s", 1.8)
@@ -225,6 +232,15 @@ class ArmController(Node):
         # schaltete die Taille kraftlos -> Oberkoerper kippte, der noch
         # balancierende Walker rannte hinterher. False = altes Verhalten.
         self.declare_parameter("estop_waist_hold", True)
+        # Quittieren (START) nach einem NOT-HALT (NUR REAL): True = die schlaffen
+        # Arme werden an der Messung uebernommen, fahren GEPLANT in die
+        # Onboard-Pose (wie bei DISABLE) und gehen dann mit der Gewichts-Rampe
+        # 1->0 an den Onboard-Regler zurueck. Nothalt-Studie 2026-12-04: blieben
+        # sie bis ENABLE schlaff (arm_sdk-Gewicht 1, kp 0), konnte der Onboard-
+        # Regler sie bei Preparation/Walk nicht posieren -- Arme baumelten,
+        # standen verdreht hinter dem Koerper, sprangen. False = altes Verhalten
+        # (schlaff bis ENABLE).
+        self.declare_parameter("estop_ack_return_arms", True)
         # Taille (Waist 12-14) halten, solange arm_sdk Gewicht hat (NUR REAL).
         # Das arm_sdk-Gewicht schaltet beim G1 Arme UND Taille vom Onboard-
         # Regler auf rt/arm_sdk um (Unitree-Beispiele kommandieren die Taille
@@ -296,6 +312,24 @@ class ArmController(Node):
         # dass der redundante Arm beim Marker-Ziehen in den zum Koerper gefalteten
         # Zweig faellt. Live tunebar.
         self.declare_parameter("ik_null_space_gain", 0.15)
+        # BOX-Modus (Controller Steuerkreuz ↑↑ / Demo-GUI »Box«, teleoperation/
+        # box_lock.py): beide Haende starr gekoppelt. Ein IK-Ergebnis wird nur
+        # angenommen, wenn die Lage der Haende zueinander hoechstens so weit vom
+        # Einrast-Stand abweicht (sonst halten BEIDE Arme am letzten guten
+        # Ergebnis und /g1pilot/box_lock/status meldet "limit"). Offline am
+        # Modell: die IK-Ziele selbst weichen bei Jog-Tempo < 1 mm ab, an einer
+        # Grenze (Reichweite, Gelenk, Orientierung geopfert) waechst es stetig.
+        self.declare_parameter("box_pos_tol_m", 0.005)
+        self.declare_parameter("box_ang_tol_deg", 2.0)
+        # Nullraum-Zug zur Grundstellung im BOX-Modus: schwach, sonst verschenkt
+        # er Bereich (Rollen +-20 statt +-42 Grad) und laesst nahe der Reichweite
+        # 3-8 mm Rest stehen (je Hand verschieden -> Box verzieht sich).
+        self.declare_parameter("box_null_space_gain", 0.03)
+        # Geplante Fahrten (Pose, Ablauf, Grundstellung, Spiegeln) bei
+        # eingerasteter Box: nur, wenn die Haende entlang der ganzen Bahn
+        # hoechstens so weit aus der Box-Lage geraten -- sonst abgelehnt.
+        self.declare_parameter("box_plan_pos_tol_m", 0.015)
+        self.declare_parameter("box_plan_ang_tol_deg", 5.0)
         # Schwerkraft-Feedforward [Nm] auf die Arm-Gelenke (aus dem Pinocchio-
         # Modell). Ohne haengt der Arm PD-bedingt ~0.05 rad unter dem Sollwert
         # (mit den schwereren Inspire-FTP-Haenden ~2-4 cm an der Hand) -> die
@@ -492,8 +526,10 @@ class ArmController(Node):
 
         from ament_index_python.packages import get_package_share_directory
         pkg_share = get_package_share_directory('g1pilot')
-        # URDF je Hand-Profil (Sim: eigene Haende wie die Haken bringen eigenes
-        # URDF mit TCP + Kollisionsgeometrie; real immer das Inspire-URDF).
+        # URDF je Hand-Profil (eigene Haende wie die Haken bringen eigenes URDF
+        # mit TCP, Kollisionsgeometrie und Masse fuer den Schwerkraft-Feedforward
+        # mit). Gilt in Sim und real; real ohne Rueckfall (HandProfileError ->
+        # Node startet nicht, statt mit falschem Kollisionsmodell zu fahren).
         from g1pilot.utils.hand_profile import urdf_path as _hand_urdf_path
         urdf_path = _hand_urdf_path(os.path.join(pkg_share, 'description_files', 'urdf'),
                                     log=lambda m: self.get_logger().warn(m))
@@ -564,6 +600,10 @@ class ArmController(Node):
                 "Selbstkollisions-Gate NICHT verfuegbar (s. IK-Log) -- "
                 "Arm-Kommandos werden ungeprueft gesendet!")
         self._gate_last_warn = 0.0
+        # Untergrenze [m] fuer das Herausfahren aus einer bestehenden
+        # Selbstkollision (_self_escaping); None = keine laeuft.
+        self._escape_floor = None
+        self._escape_pairs = set()
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -673,6 +713,17 @@ class ArmController(Node):
             for s in ("left", "right")}
         self._cmd_pose_data = pin.Data(self.ik_solver.model)
         self._cmd_pose_last = 0.0
+        # BOX-Modus: Einrasten/Loesen + Rueckmeldung (latched).
+        self._box_active = False
+        self._box_rel0 = None          # Lage rechte Hand im Rahmen der linken (SE3)
+        self._box_ik_last = None       # letztes angenommenes IK-Ergebnis (q14)
+        self._box_err_last = (0.0, 0.0)
+        self._box_limit_sent = False
+        self._box_source = ""
+        self._box_data = pin.Data(self.ik_solver.model)
+        self.create_subscription(String, BOX_LOCK_TOPIC, self._on_box_lock, 10)
+        self.pub_box_status = self.create_publisher(String, BOX_STATUS_TOPIC, qos_scene)
+        self._publish_box_status("unlocked", reason="Start")
         # Rueckkanal des Speicherns (POST /arm/save bzw. Speichern-Dialog der Demo-GUI):
         # sagt, WAS unter welchem Namen/Kategorie wirklich in der Datei landete.
         self.pub_save_status = self.create_publisher(
@@ -1732,7 +1783,8 @@ class ArmController(Node):
         bekommt so ein Sicherheitsnetz, falls sich die Umgebung bewegt hat).
 
         Selbstkollision (exakte Meshes, coal):
-          * frei -> ok; HART -> halten.
+          * frei -> ok; HART -> halten, ausser der Schritt fuehrt aus einer
+            schon bestehenden Durchdringung heraus (_self_escaping).
           * im Margenband: geplante Bahn ok (vom Planer geprueft), sonst nur,
             wenn der aktuelle Zustand auch schon im Band ist (Herausfahren).
         Umgebung (Kugelmodell, Abstaende): siehe _env_gate."""
@@ -1748,7 +1800,8 @@ class ArmController(Node):
                     self._gate_warn("Umgebung")
                     return q_prev
             full_new = self._full_config_with_arms(q_new)
-            if self._self_in_collision(full_new, hard=True):
+            if (self._self_in_collision(full_new, hard=True)
+                    and not self._self_escaping(q_prev, full_new)):
                 self._gate_warn("Koerper")
                 return q_prev
             if (self._self_in_collision(full_new) and not self._planned_motion_active
@@ -1759,6 +1812,51 @@ class ArmController(Node):
         except Exception as e:
             self.get_logger().warn(f"Kollisions-Gate-Fehler: {e} -- halte Pose.")
             return q_prev
+
+    def _self_escaping(self, q_prev: np.ndarray, full_new: np.ndarray) -> bool:
+        """Harte Selbstkollision im NEUEN Schritt: trotzdem erlaubt, wenn schon
+        der bisherige Zustand so drinsteckt (Arme wurden dort uebernommen) und
+        der Schritt nicht weiter hineinfuehrt: kein neues Paar, kein Paar
+        tiefer als die beim Hineingeraten tiefste Stelle minus
+        gate_escape_slack. Die Grenze bleibt fest, bis die Arme wieder frei
+        sind -- schrittweises Hineinkriechen ist damit ausgeschlossen.
+
+        Bug 2026-12-04 (Nothalt-Studie): Nach NOT-HALT haengen die Arme schlaff
+        und liegen an der Huefte (Sim: Hand an hip_roll, ~6 mm in den Huellen).
+        ENABLE uebernimmt diese Messung als Soll -> JEDER Jog-Schritt war "in
+        Kollision" und wurde gehalten: Arme per Controller/Marker unbeweglich,
+        geplante Fahrten (Posen, Lauf-Pose) standen bis zum Abbruch. Ein
+        striktes "kein Paar tiefer" reichte nicht: beim Wegschieben gleitet
+        die Hand an der Huefte, einzelne Paare schwanken um ~0,2 mm. Eine
+        geplante Bahn darf kurz frei werden und wieder an die Huefte streifen
+        (Planer-Trichter am Start), sonst blieb die Fahrt je nach Messung
+        haengen."""
+        full_prev = self._full_config_with_arms(q_prev)
+        prev = self.ik_solver.hard_collision_depths(full_prev)
+        if not prev:
+            # Kurz frei, dann wieder an die Huefte: nur auf einer GEPLANTEN Bahn
+            # (der Planer laesst Start/Ziel einen Trichter in der Huelle) und nur
+            # mit den Paaren/der Tiefe vom Hineingeraten. Jog/Marker: halten.
+            # Weit genug frei (ausserhalb der Marge) -> Grenze vergessen.
+            if self._escape_floor is None or not self._self_in_collision(full_prev):
+                self._escape_floor = None
+                return False
+            if not self._planned_motion_active:
+                return False
+            new = self.ik_solver.hard_collision_depths(full_new)
+            return all(k in self._escape_pairs and d >= self._escape_floor
+                       for k, d in new.items())
+        if self._escape_floor is None:
+            slack = max(0.0, float(self.get_parameter("gate_escape_slack").value))
+            self._escape_floor = min(prev.values()) - slack
+            self._escape_pairs = set(prev)
+            self.get_logger().warn(
+                f"Arme stecken in der Selbstkollisions-Huelle ({len(prev)} Paare, "
+                f"tiefste {-min(prev.values()) * 1000:.1f} mm, z. B. nach NOT-HALT an "
+                "der Huefte) -- Herausfahren erlaubt, tiefer hinein nicht.")
+        self._escape_pairs |= set(prev)
+        new = self.ik_solver.hard_collision_depths(full_new)
+        return all(k in prev and d >= self._escape_floor for k, d in new.items())
 
     def _gate_warn(self, what: str) -> None:
         now = time.time()
@@ -1879,6 +1977,7 @@ class ArmController(Node):
         self.walk_mode = False
         self._abort_planned_motion()   # keine Ueberraschungsbewegung nach dem Quittieren
         self._cancel_marker_goals("E-Stop")
+        self._box_unlock("NOT-HALT")
         # Hueftdrehung: sofort stehen bleiben, KEIN automatisches Zurueckdrehen.
         self._waist_cancel_pending("NOT-HALT")
         self._legs_walk = False
@@ -1928,18 +2027,52 @@ class ArmController(Node):
                                "Beine per Damp (loco_client). Quittieren: START.")
 
     def _on_start(self, msg: Bool):
-        """START (GUI) quittiert den E-Stop-Latch. Die Arme bleiben
-        schlaff (_arm_slack) und werden weiter gedaempft gehalten, bis ENABLE
-        MANIPULATION die Kontrolle bewusst zurueckholt -- NICHT an den
-        Onboard-Regler zurueckgeben (der wuerde sie posieren)."""
+        """START (GUI) quittiert den E-Stop-Latch. Real (estop_ack_return_arms):
+        die schlaffen Arme werden an der Messung uebernommen, fahren geplant in
+        die Onboard-Pose und gehen dann per Gewichts-Rampe an den Onboard-
+        Regler -- NIE schlagartig (Gewicht 0 bei schlaffen Armen liesse ihn sie
+        in seine Pose reissen). Sim bzw. estop_ack_return_arms=false: Arme
+        bleiben schlaff (_arm_slack), bis ENABLE MANIPULATION sie zurueckholt."""
         if msg.data and self.estop_active:
             self.estop_active = False
             # Taille wieder halten: arm_sdk hat weiter Gewicht 1, der Onboard-
             # Regler haelt sie also NICHT -- ohne das kippt der Oberkoerper,
             # sobald der Roboter wieder steht. Weich: ab Messung, kp-Rampe.
             self._waist_engage("START")
-            self.get_logger().info("E-Stop quittiert (START) -- Arme bleiben "
-                                   "gedaempft schlaff bis ENABLE MANIPULATION.")
+            if not self._estop_ack_return():
+                self.get_logger().info("E-Stop quittiert (START) -- Arme bleiben "
+                                       "gedaempft schlaff bis ENABLE MANIPULATION.")
+
+    def _estop_ack_return(self) -> bool:
+        """NUR REAL, nach dem Quittieren: schlaffe Arme sanft an den Onboard-
+        Regler zurueckgeben -- an der Messung uebernehmen (kein Sprung), geplant
+        in die Onboard-Pose fahren, dann Gewicht 1->0 (_start_release). Sonst
+        haelt arm_sdk sie mit Gewicht 1/kp 0 weiter schlaff, auch wenn der G1
+        danach in Preparation/Walk geht: der Onboard-Regler kann sie dann nicht
+        in seine Grundhaltung bringen. -> True, wenn die Rueckgabe laeuft."""
+        if (is_sim_mode() or not self.use_robot or not self._arm_slack or self.arms_enabled
+                or not bool(self.get_parameter("estop_ack_return_arms").value)):
+            return False
+        why = None
+        if self._onboard_q is None:
+            why = "Onboard-Armpose unbekannt"
+        elif not bool(self.get_parameter("release_to_onboard_pose").value) or float(
+                self.get_parameter("arm_weight_ramp_down_s").value) <= 0.0:
+            why = "Rueckgabe abgeschaltet (release_to_onboard_pose/Rampe)"
+        elif not self._waist_yaw_centered():
+            # Kein automatisches Zurueckdrehen der Huefte nach dem NOT-HALT.
+            why = "Huefte gedreht (erst GREIFEN + Mitte)"
+        if why is not None:
+            self.get_logger().warn(f"START: Arme bleiben schlaff bis ENABLE -- {why}.")
+            return False
+        self.get_logger().info("START: Arme werden an der Messung uebernommen und fahren "
+                               "geplant in die Grundhaltung des Onboard-Reglers, dann "
+                               "Uebergabe (Gewicht 1->0).")
+        self._arms_controlled_callback(Bool(data=True))
+        if not self.arms_enabled:
+            return False
+        self._arms_controlled_callback(Bool(data=False))
+        return True
 
     def _waist_engage(self, why: str) -> None:
         if getattr(self, "_waist", None) is None or not self._waist.passive:
@@ -2247,6 +2380,8 @@ class ArmController(Node):
         if not msg.data:
             if self._releasing:
                 return                   # Rueckgabe laeuft bereits
+            # Box loesen, bevor die Rueckfahrt (eigene Bahn je Arm) beginnt.
+            self._box_unlock("Arme abgegeben")
             # Real: Huefte gedreht -> erst zur Mitte, sonst risse der Onboard-
             # Regler sie beim Abrampen selbst zurueck.
             if self._release_possible() and self._waist_defer(
@@ -2278,6 +2413,7 @@ class ArmController(Node):
             self._arm_slack = False
             self._waist_engage("ENABLE")
             if not already_held:
+                self._escape_floor = None    # neue Stellung -> Grenze neu bestimmen
                 try:
                     cur = self.get_current_motor_q()
                     left = [cur[j] for j in LEFT_JOINT_INDICES_LIST]
@@ -2294,6 +2430,9 @@ class ArmController(Node):
             self.homing_reached = False
             self._align_ik_to_config(self._last_q_target[0:7],
                                      self._last_q_target[7:14])
+            if self._box_active and not already_held:
+                # Soll kommt neu aus der Messung: Box-Lage von dort.
+                self._box_lock_now("ENABLE")
             # Gewicht sanft hochfahren (bzw. Abwaertsrampe nahtlos umkehren).
             if self._weight_state != "on":
                 self._weight_state = "ramp_up"
@@ -2428,6 +2567,8 @@ class ArmController(Node):
             self._legs_walk = True
         if not msg.data or self.walk_mode:
             return
+        # BOX gilt nur im Greifen (die Lauf-Pose ist eine eigene Bahn je Arm).
+        self._box_unlock("GEHEN")
         # Huefte gedreht: erst sanft zur Mitte, dann wie gewohnt (walk_ready
         # kommt dadurch erst danach; loco_client sperrt Move() bis dahin).
         if self._waist_defer("walk", lambda: self._on_walk_mode(Bool(data=True))):
@@ -2562,7 +2703,7 @@ class ArmController(Node):
         Update in den IK-World-Frame (self.frame, Default 'pelvis') transformieren
         und ins Kugelmodell (Gate) bzw. an den Planer geben. Nur EIN TF-Lookup
         pro Update (nicht pro Marker) -- alle Marker teilen sich denselben
-        Quell-Frame, do_transform_pose_stamped() je Marker ist reine Pose-Arithmetik,
+        Quell-Frame, je Marker nur noch ein SE3-Produkt (_se3_from_quat_pos),
         keine erneute TF-Baum-Abfrage."""
         add_markers = [m for m in msg.markers
                        if m.action == Marker.ADD and sm.is_collision_marker(m)]
@@ -2570,31 +2711,43 @@ class ArmController(Node):
             self._set_environment([])
             return
         frame_id = add_markers[0].header.frame_id or "map"
+        # NICHT auf TF warten: der Callback laeuft im selben Executor wie
+        # main_loop. Mit timeout 0.2 s blockierte jedes Update ohne 'map'-Frame
+        # (Sim mit Umgebung, aber ohne Navigation) den Regeltakt -- bei 10 Hz
+        # scene_bridge sank der Arm-Regler von 250 auf ~4 Hz (Posen 5x langsamer,
+        # Controller-Jog mit Sekunden Nachlauf, gemessen 2026-12-04). Die
+        # Szene kommt ohnehin alle 0,1 s neu -> fehlt der Frame, einfach das
+        # naechste Update nehmen.
         try:
-            tf = self.tf_buffer.lookup_transform(
-                self.frame, frame_id, Time(), timeout=Duration(seconds=0.2))
+            tf = self.tf_buffer.lookup_transform(self.frame, frame_id, Time())
         except Exception as e:
             self.get_logger().warn(
-                f"[scene] TF {frame_id}->{self.frame} fehlgeschlagen: {e} -- "
-                f"Umgebungs-Objekte fuer dieses Update uebersprungen.")
+                f"[scene] TF {frame_id}->{self.frame} fehlt: {e} -- Umgebungs-Objekte "
+                f"bleiben unberuecksichtigt, bis der Frame da ist (Sim: Navigation an?).",
+                throttle_duration_sec=30.0)
             return
 
+        # Transform EINMAL als SE3, je Marker nur noch SE3-Produkt (C++).
+        # do_transform_pose_stamped() je Marker (reines Python, Affin-Matrizen
+        # bauen/zerlegen) kostete bei ~130 Markern x 10 Hz rund die Haelfte
+        # des Regeltakts (py-spy 2026-12-04, Szene A5 mit Navigation).
+        tr, rq = tf.transform.translation, tf.transform.rotation
+        T = _se3_from_quat_pos((rq.w, rq.x, rq.y, rq.z), (tr.x, tr.y, tr.z))
         objects = []
         for marker in add_markers:
             try:
-                ps = PoseStamped()
-                ps.header = marker.header
-                ps.pose = marker.pose
-                ps_t = do_transform_pose_stamped(ps, tf)
+                o, p = marker.pose.orientation, marker.pose.position
+                M = T * _se3_from_quat_pos((o.w, o.x, o.y, o.z), (p.x, p.y, p.z))
+                q = pin.Quaternion(M.rotation)
+                t = M.translation
                 half = sm.local_half_extents_from_marker(marker)
                 name, _ = sm.decode_text(marker.text)
-                o, p = ps_t.pose.orientation, ps_t.pose.position
                 objects.append({
                     "name": name or f"marker_{marker.ns}_{marker.id}",
                     "cls": sm.class_from_ns(marker.ns),
                     "half_extents": half,
-                    "pos": [p.x, p.y, p.z],
-                    "quat": [o.w, o.x, o.y, o.z],
+                    "pos": [float(t[0]), float(t[1]), float(t[2])],
+                    "quat": [float(q.w), float(q.x), float(q.y), float(q.z)],
                 })
             except Exception as e:
                 self.get_logger().warn(f"[scene] Marker uebersprungen: {e}")
@@ -3105,6 +3258,12 @@ class ArmController(Node):
                 f"(Arme nicht mehr bereit -- erneut anfordern).")
             return
         _, name, _gen, sides, traj = result
+        if not (self._releasing or self._walk_transition):
+            why = self._box_check_plan(sides, traj)
+            if why:
+                self._publish_cmd_status(ac.ST_REJECTED, reason=why, sides=sides)
+                self.get_logger().warn(f"Geplante Bewegung zu {name} abgelehnt: {why}")
+                return
         self._planned_pose_name = name
         self._planned_sides = list(sides)
         self._planned_traj_t = traj["t"]
@@ -3459,6 +3618,182 @@ class ArmController(Node):
                 self.get_logger().warn(
                     f"[marker] {side}: Ziel nicht erreichbar "
                     f"(Rest {pos_err * 100:.1f} cm / {ori_err:.1f} deg).")
+
+    # ── BOX-Modus (beide Haende gekoppelt) ────────────────────────────────
+    def _publish_box_status(self, state: str, *, side=None, reason: str = "",
+                            err=None) -> None:
+        st = {"state": state, "active": bool(self._box_active),
+              "source": self._box_source, "t": time.time()}
+        if side:
+            st["side"] = side
+        if reason:
+            st["reason"] = reason
+        if err is not None:
+            st["err_mm"] = round(err[0] * 1000.0, 2)
+            st["err_deg"] = round(math.degrees(err[1]), 2)
+        if self._box_rel0 is not None:
+            st["hand_dist_mm"] = round(float(np.linalg.norm(self._box_rel0.translation)) * 1000.0, 1)
+        self.pub_box_status.publish(String(data=json.dumps(st)))
+
+    def _box_hands(self, q14: np.ndarray):
+        """-> (T_links, T_rechts) der IK-Frames (inkl. EE-Offsets der Ziele) fuer q14."""
+        full = self._full_config_with_arms(q14)
+        q_full = pin.neutral(self.ik_solver.model)
+        for jid_idx, ros_name in enumerate(self.ik_solver._ros_joint_names):
+            if ros_name in self.ik_solver._name_to_q_index:
+                q_full[self.ik_solver._name_to_q_index[ros_name]] = float(full[jid_idx])
+        d = self._box_data
+        pin.forwardKinematics(self.ik_solver.model, d, q_full)
+        pin.updateFramePlacements(self.ik_solver.model, d)
+        return d.oMf[self.ik_solver._fid_left].copy(), d.oMf[self.ik_solver._fid_right].copy()
+
+    def _box_error(self, q14: np.ndarray):
+        """Abweichung der Lage beider Haende zueinander vom Einrast-Stand
+        -> (m, rad). Ohne Einrast-Stand (0, 0)."""
+        if self._box_rel0 is None:
+            return 0.0, 0.0
+        TL, TR = self._box_hands(q14)
+        e = self._box_rel0.inverse() * (TL.inverse() * TR)
+        return (float(np.linalg.norm(e.translation)),
+                float(np.linalg.norm(pin.log3(e.rotation))))
+
+    def _box_lock_now(self, why: str) -> None:
+        """Einrasten am aktuellen SOLL (_last_q_target): genau die Lage, die
+        auch /g1pilot/hand_cmd_pose zeigt -- daran rasten Controller/GUI ein."""
+        TL, TR = self._box_hands(self._last_q_target)
+        self._box_rel0 = TL.inverse() * TR
+        self._box_ik_last = self._last_q_target.copy()
+        self._box_err_last = (0.0, 0.0)
+        self._box_limit_sent = False
+        if not self._box_active:
+            self._box_nsg_saved = float(self.ik_solver.null_space_gain)
+        self._box_active = True
+        self.ik_solver.null_space_gain = float(self.get_parameter("box_null_space_gain").value)
+        self.get_logger().info(
+            f"BOX eingerastet ({why}): Handabstand "
+            f"{np.linalg.norm(self._box_rel0.translation) * 1000.0:.0f} mm -- beide Arme "
+            "gekoppelt, Grenze eines Arms haelt beide an.")
+        self._publish_box_status("locked", reason=why)
+
+    def _box_unlock(self, why: str) -> None:
+        if not self._box_active:
+            return
+        self._box_active = False
+        self._box_rel0 = None
+        self._box_ik_last = None
+        self.ik_solver.null_space_gain = float(getattr(
+            self, "_box_nsg_saved", self.get_parameter("ik_null_space_gain").value))
+        self.get_logger().info(f"BOX geloest ({why}).")
+        self._publish_box_status("unlocked", reason=why)
+
+    def _on_box_lock(self, msg: String) -> None:
+        try:
+            req = json.loads(msg.data)
+            active = bool(req.get("active"))
+            source = str(req.get("source", ""))[:40]
+        except (ValueError, AttributeError):
+            self.get_logger().warn(f"box_lock: kein gueltiges JSON ({msg.data[:80]!r}).")
+            return
+        if not active:
+            self._box_source = source
+            if self._box_active:
+                self._box_unlock(f"von {source or 'aussen'}")
+            return
+        if self._box_active:
+            # Schon eingerastet (Controller + GUI senden beide): Stand melden.
+            self._publish_box_status("locked", reason="schon eingerastet")
+            return
+        self._box_source = source
+        if self.walk_mode:
+            self._publish_box_status("rejected", reason="GEHEN aktiv")
+            self.get_logger().warn("BOX abgelehnt: GEHEN aktiv (erst GREIFEN).")
+            return
+        if self.estop_active or not self.arms_enabled or self._releasing or self._arm_slack:
+            self._publish_box_status("rejected", reason="Arme nicht uebernommen")
+            self.get_logger().warn("BOX abgelehnt: Arme nicht uebernommen (erst ENABLE/R2).")
+            return
+        self._box_lock_now(f"von {source or 'aussen'}")
+
+    def _box_check_ik(self, q_dict: dict) -> dict:
+        """BOX: IK-Ergebnis nur annehmen, wenn die Haende zueinander in der
+        Box-Lage bleiben. Sonst (eine Hand an Reichweite/Gelenkgrenze/
+        Orientierung geopfert/divergiert) beide auf das letzte angenommene
+        Ergebnis -> beide Arme halten synchron. -> zu verwendendes q_dict."""
+        if not self._box_active or not q_dict or self._box_ik_last is None:
+            return q_dict
+        cand = self._box_ik_last.copy()
+        if "left" in q_dict:
+            cand[0:7] = q_dict["left"]
+        if "right" in q_dict:
+            cand[7:14] = q_dict["right"]
+        try:
+            err = self._box_error(cand)
+        except Exception as e:   # noqa: BLE001 -- im Zweifel halten
+            self.get_logger().warn(f"BOX-Pruefung fehlgeschlagen ({e}) -- halte.",
+                                   throttle_duration_sec=2.0)
+            err = (float("inf"), float("inf"))
+        tol_p = float(self.get_parameter("box_pos_tol_m").value)
+        tol_a = math.radians(float(self.get_parameter("box_ang_tol_deg").value))
+        last_p, last_a = self._box_err_last
+        over = err[0] > tol_p or err[1] > tol_a
+        # Ueber der Grenze nur annehmen, was NICHT schlechter wird als das
+        # beste bisher angenommene (kleine Rauschmarge, kriecht nicht: der
+        # Bezug wird ueber der Grenze nie nach oben verschoben) -- wer z. B.
+        # nach einer geplanten Fahrt schon darueber steht, darf zurueck.
+        worse = err[0] > last_p + 2e-4 or err[1] > last_a + math.radians(0.1)
+        if over and worse:
+            if not self._box_limit_sent:
+                self._box_limit_sent = True
+                side = self._box_limit_side(cand)
+                self.get_logger().warn(
+                    f"BOX-Grenze ({side}): Haende wuerden {err[0] * 1000:.1f} mm / "
+                    f"{math.degrees(err[1]):.1f} Grad aus der Box-Lage geraten -- "
+                    "beide Arme halten.")
+                self._publish_box_status("limit", side=side, err=err,
+                                         reason="Arm an seiner Grenze")
+            return {"left": self._box_ik_last[0:7].copy(), "right": self._box_ik_last[7:14].copy()}
+        self._box_ik_last = cand
+        self._box_err_last = err if not over else (min(err[0], last_p), min(err[1], last_a))
+        if self._box_limit_sent and not over:
+            self._box_limit_sent = False
+        return q_dict
+
+    def _box_limit_side(self, cand: np.ndarray) -> str:
+        """Welche Hand ist an der Grenze? Die, deren IK-Ziel am weitesten vom
+        gefilterten Handziel liegt."""
+        out, worst = "beide", -1.0
+        TL, TR = self._box_hands(cand)
+        for side, T in (("left", TL), ("right", TR)):
+            g = self._goal_left_filt if side == "left" else self._goal_right_filt
+            if g is None:
+                continue
+            e = float(np.linalg.norm(g.translation - T.translation)) + 0.1 * float(
+                np.linalg.norm(pin.log3(g.rotation.T @ T.rotation)))
+            if e > worst:
+                out, worst = side, e
+        return out
+
+    def _box_check_plan(self, sides, traj) -> str:
+        """BOX: haelt eine geplante Bahn die Haende in der Box-Lage?
+        -> "" (ok) oder Ablehnungsgrund."""
+        if not self._box_active or self._box_rel0 is None:
+            return ""
+        tol_p = float(self.get_parameter("box_plan_pos_tol_m").value)
+        tol_a = math.radians(float(self.get_parameter("box_plan_ang_tol_deg").value))
+        qq = np.asarray(traj["q"], dtype=float)
+        idx = np.unique(np.linspace(0, len(qq) - 1, min(len(qq), 60)).astype(int))
+        worst = (0.0, 0.0)
+        for i in idx:
+            q14 = self._last_q_target.copy()
+            for k, side in enumerate(sides):
+                q14[slice(0, 7) if side == "left" else slice(7, 14)] = qq[i][7 * k:7 * k + 7]
+            e = self._box_error(q14)
+            worst = (max(worst[0], e[0]), max(worst[1], e[1]))
+        if worst[0] > tol_p or worst[1] > tol_a:
+            return (f"Box eingerastet: die Fahrt wuerde die Haende um {worst[0] * 1000:.0f} mm / "
+                    f"{math.degrees(worst[1]):.0f} Grad aus der Box-Lage bringen -- erst Box loesen "
+                    "(Controller Steuerkreuz ↑ / GUI »Beide«).")
+        return ""
 
     def _publish_hand_cmd_poses(self, q14: np.ndarray) -> None:
         """Kommandierte Handposen auf /g1pilot/hand_cmd_pose/<side> (<= 30 Hz).
@@ -3820,6 +4155,14 @@ class ArmController(Node):
                 # IK-Zweig beginnt (nach Home/geplanter Fahrt/WALK/Enable):
                 # Ergebnisse von vorher sind ungueltig.
                 self._ik_gen += 1
+                if self._box_active:
+                    # BOX: Bezug fuer die Pruefung = jetziges Soll (eine
+                    # geplante Fahrt kann die Lage um wenige mm veraendert haben).
+                    self._box_ik_last = self._last_q_target.copy()
+                    try:
+                        self._box_err_last = self._box_error(self._box_ik_last)
+                    except Exception:   # noqa: BLE001
+                        self._box_err_last = (0.0, 0.0)
             ik_branch = True
             # IK-Seed: Arm-Gelenke aus dem LETZTEN ZIEL (deterministisch), nicht
             # aus der Messung. Wuerde man aus der Messung seeden, fuehrt Mess-/
@@ -3863,6 +4206,8 @@ class ArmController(Node):
             for side in ("left", "right"):
                 if held[side]:
                     q_dict.pop(side, None)      # Gelenke exakt halten
+            # BOX: Ergebnis nur gekoppelt annehmen (beide halten an der Grenze).
+            q_dict = self._box_check_ik(q_dict)
             # Default: HALTEN. Ohne gesetztes IK-Ziel (kein Marker gezogen)
             # liefert get_joint_targets ein leeres Dict – dann muss der Arm in
             # seiner letzten Position bleiben. Frueher stand hier zeros(14), was
@@ -3925,6 +4270,17 @@ class ArmController(Node):
             for idx, joint_idx in enumerate(RIGHT_JOINT_INDICES_LIST):
                 js.position[joint_idx] = float(q_smooth[7 + idx])
             self.joint_pub.publish(js)
+
+
+def _se3_from_quat_pos(wxyz, xyz) -> SE3:
+    """SE3 aus Quaternion (w, x, y, z) + Position. Nicht normierte Quaternionen
+    werden normiert (wie tf2), eine Null-Quaternion gilt als Identitaet."""
+    w, x, y, z = (float(v) for v in wxyz)
+    n = math.sqrt(w * w + x * x + y * y + z * z)
+    if n < 1e-12:
+        w, x, y, z, n = 1.0, 0.0, 0.0, 0.0, 1.0
+    R = pin.Quaternion(w / n, x / n, y / n, z / n).matrix()
+    return SE3(R, np.array([float(v) for v in xyz]))
 
 
 def _raise_keyboard_interrupt(signum, frame):

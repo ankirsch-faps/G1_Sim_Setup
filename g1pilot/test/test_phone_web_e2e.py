@@ -350,3 +350,148 @@ def test_phone_sequence_step_mode_next(server, browser, tmp_path):
                                   for a in actions))
     assert errors == []
     ctx.close()
+
+
+def test_phone_messmodus_zeiten(server, browser, tmp_path):
+    """Messmodus (?mess): Handy-Zeitstempel + PC-Empfangszeiten -> Auswertung V8 Handy."""
+    import sys
+    import time
+    from g1pilot.teleoperation.phone.timing_log import TimingLog
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools", "eval"))
+    import eval_common as ec
+    import v8_handy_auswerten as vh
+
+    gw = G.PhoneGateway(store_path=str(tmp_path / "d.json"))
+    gw.timing = TimingLog(root=str(tmp_path / "eval"))
+    br = Bridge(gw)
+
+    def write(arr):                      # wie BleServer.write: Empfangszeit beim Eintreffen
+        t_rx = (time.time() * 1000.0, time.monotonic() * 1000.0)
+        for line in br.lines.feed("web", bytes(arr)):
+            gw.handle_line("web", line, t_rx=t_rx)
+    status = {"sim": False, "started": True, "estop": False, "ack": False, "mode": "grasp",
+              "txt": "Gestartet.", "col": "#aaa", "info": "", "loco": {}}
+    actions = []
+    ctx = browser.new_context(viewport={"width": 412, "height": 915}, is_mobile=True, has_touch=True)
+    page = ctx.new_page()
+    page.add_init_script(FAKE_BT)
+    page.expose_function("pyWrite", write)
+    page.expose_function("pyRead", br.read)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+
+    def pump(ms, until=None):
+        for _ in range(max(1, ms // 100)):
+            page.wait_for_timeout(100)
+            gw.publish_status(status)
+            acts, _ev = gw.tick()
+            for a in acts:               # wie link._do_estop: Ausfuehrung + Senden protokollieren
+                if a["action"] == "estop" and a.get("t_rx"):
+                    t = time.monotonic() * 1000.0
+                    gw.timing.row(art="estop", aktion="estop", id=a["id"], rx_wall_ms=a["t_rx"][0],
+                                  rx_mono_ms=a["t_rx"][1], exec_mono_ms=t, pub_mono_ms=t + 0.2)
+                    gw.result(a["id"], True, "NOT-HALT ausgelöst.")
+            actions.extend(acts)
+            if until is not None and until():
+                return True
+        return until() if until is not None else True
+
+    page.goto(server + "/index.html?mess")
+    code = gw.start_pairing(G.ROLE_OPERATE)
+    page.fill("#pairName", "Mess")
+    page.fill("#pairCode", code)
+    page.click("#btnPair")
+    assert pump(5000, lambda: gw.session is not None), errors
+    assert pump(2000, lambda: page.is_visible("#mainView"))
+    for _ in range(3):
+        page.click("#estop")
+        assert pump(2000, lambda: page.inner_text("#messInfo").count("Klick→Antwort") >= 1
+                    and "– ms\n" not in page.inner_text("#messInfo") + "\n")
+        pump(600)
+    assert len([a for a in actions if a["action"] == "estop"]) == 3
+    assert "Messmodus" in page.inner_text("#messInfo")
+    assert errors == []
+    ctx.close()
+
+    out = tmp_path / "aus"
+    assert vh.main([gw.timing.path, "--out", str(out)]) == 0
+    d = os.path.join(out, "v8_handy_auswertung", os.listdir(out / "v8_handy_auswertung")[0])
+    _m, _c, rows = ec.read_csv(os.path.join(d, "druecke.csv"))
+    assert len(rows) == 3
+    for r in rows:
+        assert float(r["handy_warten_ms"]) >= 0.0
+        assert 0.0 <= float(r["ble_schreiben_ms"]) < 1000.0
+        # gleiche Uhr im Test: Versatz ~ 0, Hinweg zwischen 0 und Schreibdauer
+        assert -1.0 <= float(r["ble_hin_ms"]) <= float(r["ble_schreiben_ms"]) + 1.0
+        assert float(r["pc_warten_ms"]) >= 0.0
+        assert r["klick_bis_topic_ms"] != ""
+
+
+def test_phone_estop_vorrang(server, browser, tmp_path):
+    """NOT-HALT drängelt sich in der Bluetooth-Warteschlange vor (Handy-Seite v13).
+
+    Jeder Lesevorgang dauert hier 120 ms, und die Seite liest den Status fast
+    ununterbrochen (Herzschlag, Abfrage, Benachrichtigungen). Ohne Vorrang wartete der
+    NOT-HALT hinter allen schon eingereihten Vorgängen (am echten G1 280–660 ms).
+    Mit Vorrang wartet er höchstens den einen laufenden Vorgang ab."""
+    import re
+    import time
+
+    gw = G.PhoneGateway(store_path=str(tmp_path / "d.json"))
+    br = Bridge(gw)
+    slow = {"on": False}
+
+    def read(uuid):
+        if slow["on"]:
+            time.sleep(0.12)
+        return br.read(uuid)
+
+    status = {"sim": False, "started": True, "estop": False, "ack": False, "mode": "grasp",
+              "txt": "Gestartet. " + "x" * 600, "col": "#aaa", "info": "", "loco": {}}
+    actions = []
+    ctx = browser.new_context(viewport={"width": 412, "height": 915}, is_mobile=True, has_touch=True)
+    page = ctx.new_page()
+    page.add_init_script(FAKE_BT)
+    page.expose_function("pyWrite", lambda arr: [gw.handle_line("web", line) for line in
+                                                 br.lines.feed("web", bytes(arr))])
+    page.expose_function("pyRead", read)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+
+    def pump(ms, until=None):
+        for _ in range(max(1, ms // 100)):
+            page.wait_for_timeout(100)
+            gw.publish_status(status)
+            acts, _ev = gw.tick()
+            for a in acts:
+                if a["action"] == "estop":
+                    gw.result(a["id"], True, "NOT-HALT ausgelöst.")
+            actions.extend(acts)
+            if until is not None and until():
+                return True
+        return until() if until is not None else True
+
+    page.goto(server + "/index.html?mess")
+    code = gw.start_pairing(G.ROLE_OPERATE)
+    page.fill("#pairName", "Vorrang")
+    page.fill("#pairCode", code)
+    page.click("#btnPair")
+    assert pump(5000, lambda: gw.session is not None), errors
+    assert pump(2000, lambda: page.is_visible("#mainView"))
+    slow["on"] = True
+    werte = []
+    for k in range(3):
+        for _ in range(4):                       # Warteschlange mit Lesevorgängen füllen
+            page.evaluate("window.dispatchEvent(new Event('focus'))")
+        pump(300)
+        page.click("#estop")
+        assert pump(4000, lambda: page.inner_text("#messInfo").count("Klick→Senden") >= k + 1
+                    and "Klick→Senden – ms" not in page.inner_text("#messInfo"))
+        txt = page.inner_text("#messInfo")
+        werte = [float(x) for x in re.findall(r"Klick→Senden ([0-9.]+) ms", txt)]
+        pump(400)
+    assert len(werte) == 3, werte
+    # höchstens ein laufender Lesevorgang (120 ms) plus Spielraum für den Browser
+    assert max(werte) < 300, werte
+    assert errors == []
+    ctx.close()

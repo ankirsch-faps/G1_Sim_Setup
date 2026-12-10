@@ -42,6 +42,7 @@ Am echten Roboter erst in der GUI starten, siehe unten.
 | Steuerkreuz → | **rechte** Hand wählen (LED grün, Standard) |
 | Steuerkreuz ↑ | **beide** Hände, parallel (LED violett) — z. B. eine Kiste tragen |
 | Steuerkreuz ↓ | **beide gespiegelt** (LED türkis): links/rechts und Drehungen spiegelbildlich, Bezug ist die rechte Hand — z. B. Hände auseinander/zueinander |
+| Steuerkreuz ↑ **in BEIDE** (also ↑ zweimal) | **BOX** (LED pink): beide Hände **starr gekoppelt**, Drehpunkt ist die Mitte zwischen den Händen — z. B. eine geklemmte Kiste drehen. Erneut ↑ (oder ←/→/↓) löst die Box. Siehe [Box-Modus](#box-modus-steuerkreuz--zweimal) |
 | Dreieck | Umschalten **VERSCHIEBEN ↔ DREHEN**. Beim Wechsel zu VERSCHIEBEN vibriert der Controller kurz, beim Wechsel zu DREHEN nicht — so ohne GUI unterscheidbar. Beim Drehen leuchtet die LED zusätzlich gedimmt |
 | Linker Stick | VERSCHIEBEN: vor/zurück + links/rechts · DREHEN: kippen (Finger hoch/runter) + schwenken. Rastet auf die Achse ein (bis 20° daneben zählt nur die Hauptrichtung), erst echt schräg fahren beide Achsen |
 | Rechter Stick | VERSCHIEBEN: hoch/runter (vertikal) · DREHEN: rollen (horizontal) |
@@ -53,9 +54,9 @@ Am echten Roboter erst in der GUI starten, siehe unten.
 | Share **1 s halten** | Grundstellung (Arme neben den Körper, geplant um Hindernisse herum) |
 | PS | **NOT-HALT** (wie in den GUIs: Arme schlaff, Hände aus; real Taille gehalten und Beine nur StopMove, der G1 bleibt stehen; siehe [51-A-Notaus.md](51-A-Notaus.md)) |
 | **Steuerkreuz ← / → + Kreuz 2 s halten** | **ARM SPIEGELN**: der Arm der gedrückten Seite fährt geplant (Planer + Kollisionsschutz) in die exakt gespiegelte Pose des anderen Arms — z. B. rechten Arm hinstellen, dann ← + Kreuz halten: der linke Arm spiegelt ihn. Controller vibriert während des Haltens, vorzeitig loslassen bricht ab. Siehe [Arm spiegeln](#arm-spiegeln-steuerkreuz--kreuz) |
-| **R1 + L1 + PS 2 s halten** | **VOLL-NOTAUS**: ganzer G1 in Damp, auch die Beine. Controller vibriert während des Haltens, vorzeitig loslassen bricht ab. Siehe [Voll-Notaus](#voll-notaus-r1--l1--ps) |
+| **R1 + L1 + PS 1,5 s halten** | **VOLL-NOTAUS**: ganzer G1 in Damp, auch die Beine. Controller vibriert während des Haltens, vorzeitig loslassen bricht ab. Siehe [Voll-Notaus](#voll-notaus-r1--l1--ps) |
 | **L2 drücken** | Modus **GEHEN** (LED blau wie die GUI-Kachel GEHEN): Arm-Tasten und Sticks gesperrt, bis R2; L1/R1 = Geh-Tempo |
-| **L2 halten** | **Gehen** (Totmann): Sticks, L1/R1 und Steuerkreuz ▲/▼ gehören dem Gehen, siehe [Gehen mit L2](#gehen-mit-l2) |
+| **L2 halten** | **Gehen** (Totmann): Sticks und L1/R1 gehören dem Gehen, das Steuerkreuz ist ohne Wirkung, siehe [Gehen mit L2](#gehen-mit-l2) |
 | **R2 drücken** | Modus **GREIFEN**: Arme übernehmen, Arm-Steuerung wieder frei. Schon im GREIFEN, Arme aber abgegeben (z. B. nach NOT-HALT): R2 übernimmt sie wieder (Sim: + stehen) |
 | **R2 halten + rechter Stick ←/→** | **HÜFTE drehen** (Oberkörper links/rechts, LED weiß), Arme drehen mit. Siehe [Hüfte drehen](24-A-Hueftdrehung.md) |
 | **R2 halten + R3** | Hüfte sanft zurück zur Mitte |
@@ -121,7 +122,7 @@ was auf einer Seite gewählt wird, zeigt die andere sofort.
 | Was | am Controller | in der Demo-GUI |
 |---|---|---|
 | Modus GEHEN / GREIFEN | L2 / R2 | Kacheln GEHEN / GREIFEN |
-| Hand-Auswahl | Steuerkreuz ◀ ▶ ▲ ▼ | GREIFEN → Hand bewegen: Links / Rechts / Beide / **Gespiegelt** |
+| Hand-Auswahl | Steuerkreuz ◀ ▶ ▲ ▼ (▲ in Beide = Box) | GREIFEN → Hand bewegen: Links / Rechts / Beide / **Gespiegelt** / **Box** |
 | Tempo »Hand bewegen« | L1 / R1 | Tempo Langsam / Normal / Schnell |
 | Geh-Tempo | im GEHEN L1 / R1 (auch L2 halten + ▲ / ▼) | GEHEN → Tempo Langsam / Normal (Schnell nur Anzeige) |
 
@@ -147,6 +148,63 @@ was auf einer Seite gewählt wird, zeigt die andere sofort.
   rechts *Belegung* (Name im Tooltip, bei Xbox mit Tasten-Zuordnung).
 - Zeitstempel je Feld, der neueste gewinnt. Ein alter Modus (vor dem Start
   des jeweiligen Programms gewählt) wird nicht übernommen.
+
+## Box-Modus (Steuerkreuz ↑ zweimal)
+
+Seit 2026-12-03. Zum Halten und Drehen einer Kiste zwischen beiden Händen:
+die Hände bleiben **zueinander fest**, bewegt wird die „Box“ als Ganzes.
+Drehpunkt ist die Mitte zwischen den Händen — Box nach rechts gieren heißt:
+linke Hand fährt vor und dreht mit, rechte Hand fährt zurück und dreht mit.
+
+**So geht's**
+
+1. Hände an die Kiste bringen und **zudrücken** (z. B. in **Gespiegelt**:
+   Stick links/rechts fährt die Hände zueinander). Der Druck bleibt im
+   Box-Modus erhalten — eingerastet wird auf den **kommandierten** Händen,
+   nicht auf den gemessenen.
+2. **Steuerkreuz ↑** (Beide, LED violett), dann **nochmal ↑** → **BOX**,
+   LED **pink**, Statuszeile „BOX – beide Hände gekoppelt“.
+3. Sticks wie gewohnt, nur auf die Box bezogen:
+
+| Bedienung | in BOX |
+|---|---|
+| Linker Stick (VERSCHIEBEN) | Box vor/zurück, links/rechts (Oberkörper-Achsen) |
+| Rechter Stick (VERSCHIEBEN) | Box hoch/runter |
+| Linker Stick (DREHEN) | Box **kippen** (nicken, um die Hand-Hand-Achse) und **gieren** (links/rechts drehen, Drehpunkt Mitte) |
+| Rechter Stick (DREHEN) | Box **rollen** (um die Vor-Achse: eine Hand hoch, die andere runter) |
+| Dreieck, L1/R1, Kreuz | wie immer (Umschalten, Tempo, Stopp) |
+| Kreis (Hand öffnen) | **gesperrt** (lange Vibration) — sonst fiele die Kiste. Erst Box lösen |
+| Viereck (Hand schließen) | erlaubt |
+| Steuerkreuz ↑ | Box lösen → BEIDE. ←/→/↓ lösen ebenfalls und wählen direkt |
+
+**Grenze:** kommt ein Arm nicht weiter (Reichweite, Gelenkgrenze, Körper),
+halten **beide** Hände sofort an, die Box bleibt starr (Controller vibriert
+lang, Statuszeile nennt die Hand). Sticks loslassen, dann in eine andere
+Richtung. Der arm_controller prüft das selbst: weichen die Hände mehr als
+5 mm / 2° von ihrer Box-Lage ab, nimmt er die neue Stellung nicht an.
+
+**Bereiche** (Pose »Box fixieren«, Inspire-Hände, ohne Hüfte): Gieren etwa
+±22° (danach stößt das Handgelenk an den Oberkörper — für mehr die **Hüfte
+drehen**, R2 halten + rechter Stick, die Box dreht mit), Rollen ±20°,
+Kippen −33° … +90°, Verschieben mehrere cm in jede Richtung.
+
+**Wie fest drücken?** Real drückt ein Arm mit `kp` 60 nur etwa **0,34 N je
+mm** Vordruck. In der Sim (MuJoCo, echte IK-Kette, Real-Gains) hält eine
+**1-kg-Kiste erst mit 3–4 cm Zudrücken je Hand** (10–14 N), 1–2 cm reichen
+nicht; **2 kg hält mit den Real-Gains gar nicht** (mit den Sim-Gains ab
+3–4 cm). Hält sie, rutscht sie bei allen Box-Bewegungen nur 2–5 mm / 2–5°.
+Also: in *Gespiegelt* die Hände 3–4 cm über die Kistenwand hinaus
+zudrücken, dann BOX. Messwerte: `analysen/box_lock_sim.md` im Projektordner.
+
+**Sonst noch:**
+- Posen, Abläufe, Grundstellung und Spiegeln laufen in BOX nur, wenn die
+  geplante Fahrt die Hände in der Box-Lage hält (≤ 15 mm / 5°) — sonst lehnt
+  der arm_controller ab („Box eingerastet … erst Box lösen“).
+- NOT-HALT, Arme abgeben und GEHEN lösen die Box im arm_controller. Nach
+  R2/ENABLE rastet sie (Auswahl noch BOX) neu auf der jetzigen Lage ein.
+- Ohne kommandierte Handposen (arm_controller läuft nicht) wird BOX nicht
+  gewählt: lange Vibration, Auswahl bleibt BEIDE.
+- Die Demo-GUI kann dasselbe: GREIFEN → Hand bewegen → Arm **Box**.
 
 ## Hüfte drehen (R2 halten)
 
@@ -198,7 +256,7 @@ leuchtet das Feld dort grün auf, die Statuszeile zeigt
 |---|---|
 | Linker Stick | **vor/zurück** + **seitlich** gehen |
 | Rechter Stick (horizontal) | **drehen** (links/rechts) |
-| R1 / L1 oder Steuerkreuz ▲ / ▼ | Geh-Tempo schneller / langsamer (R1/L1 auch ohne L2, solange Modus GEHEN): Langsam 35 % · Normal 65 % · Schnell 100 % der Geh-Limits (`G1_MAX_VX` 0,4 m/s, `G1_MAX_VY` 0,3 m/s, `G1_MAX_VYAW` 0,4 rad/s). Start **Langsam** (kurze Vibration je Stufe) |
+| R1 / L1 | Geh-Tempo schneller / langsamer (auch ohne L2, solange Modus GEHEN): Langsam 35 % · Normal 65 % · Schnell 100 % der Geh-Limits (`G1_MAX_VX` 0,4 m/s, `G1_MAX_VY` 0,3 m/s, `G1_MAX_VYAW` 0,4 rad/s). Start **Langsam** (kurze Vibration je Stufe) |
 | L2 loslassen | **sofort Stopp** |
 
 - L2 schaltet zugleich in den Modus GEHEN (siehe oben): die Arme halten
@@ -222,7 +280,7 @@ Zum **Ablegen** des Controllers: **Options** (Xbox: **Menu**) drücken sperrt
 ihn, nochmal Options entsperrt. Gedacht gegen versehentlich gedrückte
 Trigger beim Hinlegen (L2 = GEHEN/laufen, R2 = GREIFEN/Hüfte).
 
-- **Gesperrt wirkt nur noch:** PS (**NOT-HALT**), R1 + L1 + PS 2 s
+- **Gesperrt wirkt nur noch:** PS (**NOT-HALT**), R1 + L1 + PS 1,5 s
   (**Voll-Notaus**) und Options (entsperren). L2/R2, Sticks, Steuerkreuz,
   Kreuz, Kreis/Viereck, Dreieck, L1/R1, L3 und Share tun nichts — auch das
   Gehen (`ps4_walk`) nicht. Jeder solche Tastendruck (auch L2/R2) vibriert
@@ -249,13 +307,16 @@ Die Demo-GUI zeigt ihn dann auch an (Modus aus, real erscheint wieder
 sperrt ein NOT-HALT aus der GUI auch den Controller (LED rot).
 
 Danach ignoriert der Controller alles außer PS, bis quittiert ist: Sim in
-der Demo-GUI einen Modus wählen, Real »Start«. Das Quittieren liegt absichtlich nicht auf dem Controller: in der Sim
+der Demo-GUI einen Modus wählen, Real »Start«. Der NOT-HALT setzt auch den
+Modus am Controller zurück: nach dem Quittieren wählt das erste **L2**
+(GEHEN) bzw. **R2** (GREIFEN, Arme übernehmen) den Modus neu, die Demo-GUI
+folgt. Das Quittieren liegt absichtlich nicht auf dem Controller: in der Sim
 setzt START den Roboter auch zurück, real schaltet es den Roboter in Standby.
 
 ## Voll-Notaus (R1 + L1 + PS)
 
 Zusätzlich zum NOT-HALT (PS allein, Oberkörper) gibt es einen **kompletten
-Notaus für den ganzen G1**: R1, L1 und PS gleichzeitig **2 s halten**.
+Notaus für den ganzen G1**: R1, L1 und PS gleichzeitig **1,5 s halten**.
 Die Reihenfolge ist egal. Drückt man L1 oder R1 zuerst, verstellt das kurz
 das Tempo; sobald PS dazukommt, wird dieser Tempo-Schritt zurückgenommen.
 (Bis 2026-10-19 war es R1 + R2 + PS.)
@@ -284,8 +345,8 @@ Startleiste der Demo-GUI: **Preparation** (am Kran), dann **Walk**; danach
 Arme wieder mit R2/ENABLE übernehmen.
 
 Abschalten: Parameter `full_estop_hold_s:=0` am `ps4_arm_teleop`.
-In der Sim wirkt der Voll-Notaus wie der NOT-HALT (loco_sim dämpft dort ohnehin
-den ganzen Roboter).
+In der Sim wie real: der NOT-HALT (PS) lässt den Roboter stehen, der
+Voll-Notaus macht ihn ganz weich (er fällt um).
 
 ## Arm spiegeln (Steuerkreuz + Kreuz)
 
@@ -366,13 +427,13 @@ vorgesehen.
 | Share 1 s | **View** 1 s (linke kleine Taste) | Grundstellung |
 | Options | **Menu** (rechte kleine Taste) | Controller sperren / entsperren |
 | PS | **Xbox-Taste** | **NOT-HALT** (Oberkörper) |
-| R1 + L1 + PS 2 s | **RB + LB + Xbox-Taste 2 s** | **VOLL-NOTAUS**, Controller vibriert beim Halten |
+| R1 + L1 + PS 1,5 s | **RB + LB + Xbox-Taste 1,5 s** | **VOLL-NOTAUS**, Controller vibriert beim Halten |
 | Steuerkreuz ←/→ + Kreuz 2 s | **Steuerkreuz ←/→ + A 2 s** | **Arm spiegeln** (nicht Xbox-X: das ist Viereck = Hand schließen) |
 | Sticks, Steuerkreuz | gleich | gleich |
 | L3 | L3 (linken Stick drücken) | **Ablauf weiter** (Schritt für Schritt) |
 | Touchpad | – | frei; die Share-Taste der Series-Controller (Mitte) ist frei |
 
-**Was gleich ist:** Totmann (LT), GEHEN/GREIFEN mit LT/RT, NOT-HALT, Voll-Notaus mit 2 s Halten und
+**Was gleich ist:** Totmann (LT), GEHEN/GREIFEN mit LT/RT, NOT-HALT, Voll-Notaus mit 1,5 s Halten und
 Vibration, Tempo-Stufen, Abriss-Erkennung über den Joy-Timeout, Vorrang
 PS4 → Xbox: sind beide verbunden, gilt der PS4-Controller.
 `G1_CONTROLLER=xbox` (oder `ps4`) erzwingt einen.
@@ -390,7 +451,7 @@ PS4 → Xbox: sind beide verbunden, gilt der PS4-Controller.
   (und mit RB + LB der Voll-Notaus), die Grundstellung wandert auf die
   **Share-Taste** in der Mitte (nur Series-Controller). Die Xbox-Taste hat
   dann keine Wirkung. Hinweis: Xbox-Taste **lange** (mehrere Sekunden) halten
-  schaltet den Controller aus — für die 2 s des Voll-Notaus kein Problem; ausgeschaltet
+  schaltet den Controller aus — für die 1,5 s des Voll-Notaus kein Problem; ausgeschaltet
   heißt Abriss, die Hand bzw. der G1 hält an.
 - **Hängende Funkverbindung (Bluetooth):** der PS4 hat dafür das
   Sensor-Teilgerät (0,3 s). Der Xbox-Controller hat keins. Stattdessen liest
@@ -416,7 +477,11 @@ PS4 → Xbox: sind beide verbunden, gilt der PS4-Controller.
   nicht getestet.
 - **Vibration** geht über Force-Feedback mit `xpad`, `xpadneo` und
   `hid-microsoft` (je nach Kernel). Ohne Force-Feedback fehlt sie — das ist dann
-  nur Komfort, der Voll-Notaus löst trotzdem nach 2 s aus.
+  nur Komfort, der Voll-Notaus löst trotzdem nach 1,5 s aus. Über
+  **Bluetooth** vibriert der Xbox-Controller nur mit halber Stärke
+  (`G1_XBOX_BT_RUMBLE=0.5`, 0 = aus, 1 = voll): volle Vibration beider Motoren
+  zieht viel Strom und kann die Funkverbindung kippen, siehe
+  [Bluetooth bricht ab](#xbox-bluetooth-bricht-ab-voll-notaus-kommt-nicht).
 - Falls ein Treiber X und Y vertauscht meldet (X oben): Parameter
   `xbox_swap_xy:=true` am `ps4_joystick`.
 
@@ -438,6 +503,72 @@ Xbox-Tasten.
 |---|---|---|
 | `G1_CONTROLLER` | `auto` | `auto` = PS4 oder Xbox (beide da: PS4), `ps4` / `xbox` = nur dieser |
 | `G1_XBOX_PS_BUTTON` | `xbox` | `view` = View-Taste ist NOT-HALT (statt der Xbox-Taste) |
+| `G1_XBOX_BT_RUMBLE` | `0.5` | Vibrationsstärke über Bluetooth (0 = aus, 1 = voll wie per Kabel) |
+
+### Xbox: Bluetooth bricht ab, Voll-Notaus kommt nicht
+
+Symptom (Nils, 2026-12-07): per Bluetooth trennt der Controller oft; beim
+Voll-Notaus (RB + LB + Xbox) kommt der normale NOT-HALT und die Vibration,
+der Voll-Notaus aber nicht. Per Kabel geht alles.
+
+**Was im Code dazu geändert ist:** Früher brach jede Datenlücke > 0,3 s (bzw.
+0,5 s Joy-Timeout) das Halten ab, und nach dem Wiederverbinden galten alle
+Tasten bis zum nächsten Ereignis als losgelassen. Jetzt: Lücke bis 4 s mit
+danach weiter gedrückter Kombination → Halten zählt weiter, Auslösen 0,3 s
+nach der Rückkehr; beim Verbinden schon gedrückte Tasten werden vom Kernel
+übernommen; die Bluetooth-Vibration ist halb so stark und es geht je
+Vibration ein Funkbericht weniger raus. **Trotzdem gilt: am echten Roboter
+USB-Kabel.** Ein Controller, der beim Notaus die Verbindung verliert, ist
+kein verlässlicher Notaus; der Unitree-Handsender bleibt die Rückfallebene.
+
+**Ursache am PC eingrenzen** (Host, nicht im Container; `eventN` aus
+`ls -l /dev/input/by-id/` oder `cat /proc/bus/input/devices`):
+
+1. **Akku:** frische Batterien / voll geladenes Akkupack. Schwache Zellen +
+   volle Vibration = Spannungseinbruch → Controller-Funk startet neu (per
+   Kabel kommt der Strom vom USB, daher dort kein Problem).
+   Ladestand: `upower -d | grep -B2 -A12 -i xbox`.
+2. **Treiber feststellen:** `lsmod | grep -E "xpadneo|hid_microsoft"`,
+   `sudo dmesg | grep -i -E "xpadneo|microsoft|045e"`. Beim Verbinden
+   loggt `ps4_joystick` „Bluetooth ohne xpadneo“, wenn der Standardtreiber läuft.
+3. **Mitschnitt beim Fehler:** drei Terminals, dann den Voll-Notaus ein paar
+   Mal probieren (ohne Roboter, Sim reicht):
+   - `sudo dmesg -wT` — gesucht: `failed to send FF report`, `input: … disconnected`, `hid … report too short`
+   - `sudo btmon -w /tmp/xbox.btsnoop` (Paket `bluez`, ggf. `bluez-hcidump`) — danach
+     `btmon -r /tmp/xbox.btsnoop | grep -A4 "Disconnect Complete"`. Grund
+     `Connection Timeout (0x08)` = Funk/Strom weg (Akku, Störung, Abstand),
+     `Remote User Terminated (0x13)` oder `Remote Device Terminated due to Power Off (0x15)` = Controller hat selbst getrennt
+     (Abschalten/Brown-out), `Connection Terminated By Local Host (0x16)` = PC/BlueZ hat getrennt
+     (Energiesparen des Adapters, ERTM, Treiber).
+   - `journalctl -f -u bluetooth` und die Logs von `ps4_joystick`/`ps4_arm_teleop`
+     („getrennt“, „seit 0.3 s keine Daten“, „Funkabriss?“, „Funklücke zurück“).
+4. **Vibration als Auslöser prüfen:** einmal mit `G1_XBOX_BT_RUMBLE=0`
+   starten. Klappt der Voll-Notaus dann jedes Mal, ist die Vibration (Strom)
+   der Auslöser → Akku prüfen, Wert klein lassen. Ohne ROS:
+   `sudo fftest /dev/input/eventN` (Paket `joystick`), Effekt 0/1 mehrfach
+   abspielen und dabei `dmesg -w` beobachten.
+5. **Taste bleibt gedrückt?** `sudo evtest /dev/input/eventN` (Hauptgerät,
+   bei Standardtreiber zusätzlich „… Consumer Control“): RB + LB + Xbox 3 s
+   halten. Erwartet: `BTN_MODE` bzw. `KEY_HOMEPAGE` value 1 und erst beim
+   Loslassen value 0. Kommt sofort wieder 0, meldet die Firmware die
+   Xbox-Taste nur als Impuls → `G1_XBOX_PS_BUTTON=view` oder Firmware
+   aktualisieren. Läuft Steam oder belegt der Desktop die Taste
+   (`KEY_HOMEPAGE` öffnet z. B. den Browser), das abschalten.
+6. **Bluetooth-Adapter:** `lsusb` (Chipsatz; Broadcom-Dongles sind mit
+   Xbox-Controllern als wackelig bekannt, Intel/CSR meist besser);
+   USB-Energiesparen des Adapters aus:
+   `echo on | sudo tee /sys/bus/usb/devices/<adapter>/power/control` bzw.
+   `options btusb enable_autosuspend=0` in `/etc/modprobe.d/btusb.conf`.
+   2,4-GHz-WLAN am selben PC/Router stört Bluetooth — G1-Netz per Kabel
+   oder 5 GHz. Abstand/Sichtlinie zum Adapter (USB-Verlängerung nach vorn).
+7. **Controller-Firmware** aktualisieren (Xbox-Zubehör-App unter Windows oder
+   an einer Xbox). Nur bei alter Xbox-One-S-Firmware mit `xpadneo`:
+   `echo Y | sudo tee /sys/module/bluetooth/parameters/disable_ertm`. Mit
+   `xpadneo` lässt sich die Vibration zusätzlich im Treiber dämpfen
+   (Modulparameter `rumble_attenuation`).
+
+Den `btmon`-Mitschnitt und die `dmesg`-Zeilen eines Fehlversuchs reichen,
+um die Ursache festzumachen.
 
 ## Echter Roboter
 
@@ -464,7 +595,7 @@ Mit dem Schalter gilt am echten Roboter:
   gedämpft), die Taille bleibt gehalten, die Beine bekommen nur `StopMove`
   und **kein Damp**: der G1 bleibt stehen (seit 2026-10-15, alter Stand mit
   `G1_ESTOP_DAMP_LEGS=1`). Den ganzen G1 auf Damp setzt nur der
-  [Voll-Notaus](#voll-notaus-r1--l1--ps) (R1 + L1 + PS 2 s), dann sackt
+  [Voll-Notaus](#voll-notaus-r1--l1--ps) (R1 + L1 + PS 1,5 s), dann sackt
   er in den Kran. Zum sanften Anhalten der Hand **Kreuz** (Hand steht,
   Roboter bleibt stehen). Übergeordnet bleibt die Unitree-Fernbedienung.
   Wer PS nur als Stopp will: `G1_PS4_PS_ESTOP=0` (dann wirkt PS wie Kreuz).
@@ -534,6 +665,7 @@ Ablauf:
 
 | Symptom | Ursache / Abhilfe |
 |---|---|
+| Xbox per Bluetooth: trennt oft, Voll-Notaus kommt nicht (nur NOT-HALT + Vibration) | Akku, Vibration, Adapter → [Bluetooth bricht ab](#xbox-bluetooth-bricht-ab-voll-notaus-kommt-nicht); am Roboter USB-Kabel. |
 | Xbox: NOT-HALT per Xbox-Taste tut nichts | Taste wird abgefangen (Steam/Desktop) → `G1_XBOX_PS_BUTTON=view`, siehe [Xbox-Controller](#xbox-controller). |
 | Xbox: Tasten/Sticks vertauscht | `ros2 topic echo /g1pilot/ps4/joy` prüfen; X/Y vertauscht → `xbox_swap_xy:=true`; sonst Controller-Firmware aktualisieren (Xbox-Zubehör-App) oder `xpadneo` nehmen. |
 | Log: „Kein PS4-Controller gefunden … Warte“ | Controller nicht gekoppelt oder Container ohne `/dev/input` (über start.sh starten bzw. `COMPOSE_FILE=…:docker-compose.ps4.yml`). |
